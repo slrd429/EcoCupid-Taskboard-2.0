@@ -1,0 +1,462 @@
+// =========================================================================
+// 📢 DISCORD BROADCAST ENGINE (OPTIMIZED WITH ORIGINAL VISUAL FORMATTING)
+// =========================================================================
+
+function getDiscordIdMap() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const teamSheet = ss.getSheetByName(TEAM_SHEET_NAME);
+
+  if (!teamSheet) {
+    return { idMap: { "Sofia": "", "Vayla": "", "Pranav": "", "Bryan": "" }, sortedNames: ["Sofia", "Vayla", "Pranav", "Bryan"], trackedMessageIds: {}, memberRowMap: {} };
+  }
+
+  const data = teamSheet.getDataRange().getValues();
+  let tempArray = [];
+  let idMap = {};
+  let trackedMessageIds = {};
+  let memberRowMap = {};
+
+  for (let i = 1; i < data.length; i++) {
+    const name = data[i][0] ? data[i][0].toString().trim() : "";
+    const discordId = data[i][1] ? data[i][1].toString().trim() : "";
+    const sortVal = data[i][2] !== "" ? parseInt(data[i][2]) : 999;
+    const msgId = data[i][3] ? data[i][3].toString().trim() : "";
+
+    if (name !== "") {
+      idMap[name] = discordId;
+      trackedMessageIds[name] = msgId;
+      memberRowMap[name] = i + 1; // 1-indexed row position for updates
+      tempArray.push({ name: name, order: sortVal });
+    }
+  }
+
+  tempArray.sort((a, b) => a.order - b.order);
+  const sortedNames = tempArray.map(item => item.name);
+
+  return { idMap, sortedNames, trackedMessageIds, memberRowMap };
+}
+
+function sendWeeklySummaryByAssignee(forcedDelay) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_NAME);
+  const teamSheet = ss.getSheetByName(TEAM_SHEET_NAME);
+  if (!sheet || !teamSheet) return;
+
+  // Rule 1: The Single Read Rule (Load spreadsheet tasks into local runtime RAM)
+  const data = sheet.getDataRange().getValues();
+  const teamData = getDiscordIdMap();
+  const discordIdMap = teamData.idMap;
+  const coreOrder = teamData.sortedNames;
+  const trackedMessageIds = teamData.trackedMessageIds;
+  const memberRowMap = teamData.memberRowMap;
+
+  // Clear hour markers for clean day-level evaluations (Prevents boundary drifting)
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const currentDayIndex = today.getDay(); // 2 for Tuesday
+
+  // Target the NEXT Wednesday (tomorrow if executed on Tuesday)
+  let wednesday = new Date(today);
+  let distanceToWed = (currentDayIndex === 2) ? 1 : (3 - currentDayIndex + (currentDayIndex > 3 ? 7 : 0));
+  wednesday.setDate(today.getDate() + distanceToWed);
+  wednesday.setHours(0, 0, 0, 0);
+
+  // End at the following Tuesday
+  let tuesday = new Date(wednesday);
+  tuesday.setDate(wednesday.getDate() + 6);
+  tuesday.setHours(23, 59, 59, 999);
+
+  const formatHeaderDate = (d) => Utilities.formatDate(d, Session.getScriptTimeZone(), "MM/dd");
+  const dateRangeStr = `${formatHeaderDate(wednesday)} - ${formatHeaderDate(tuesday)}`;
+
+  // Initialize structured data memory buckets per team member
+  let compiledAssigneeData = {};
+  coreOrder.forEach(member => {
+    compiledAssigneeData[member] = { overdueTasks: [], ongoingTasks: [], days: {} };
+  });
+  compiledAssigneeData["Unassigned"] = { overdueTasks: [], ongoingTasks: [], days: {} };
+
+  const getDayKey = (d) => Utilities.formatDate(d, Session.getScriptTimeZone(), "yyyy-MM-dd");
+  
+  // Pre-populate daily sub-buckets for the 7-day tracking frame
+  for (let i = 0; i < 7; i++) {
+    let currentLoopDay = new Date(wednesday);
+    currentLoopDay.setDate(wednesday.getDate() + i);
+    let dayKey = getDayKey(currentLoopDay);
+
+    coreOrder.forEach(member => {
+      compiledAssigneeData[member].days[dayKey] = { dateObj: currentLoopDay, tasks: [] };
+    });
+    compiledAssigneeData["Unassigned"].days[dayKey] = { dateObj: currentLoopDay, tasks: [] };
+  }
+
+  // Rule 2: Zero-Cell Matrix Loop (Process task arrays completely in CPU memory)
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    const task = buildTaskObject(row, i + 2);
+
+    const taskId = task.taskId;
+    const desc = task.description;
+    let assignee = task.assignee || "Unassigned";
+    const dueDateRaw = task.dueDate;
+    let status = task.status || STATUS.NOT_STARTED;
+
+    // Exclude tasks missing core metadata (Do not skip completed tasks anymore)
+    if (!desc || !taskId || status === STATUS.CANCELLED || status === STATUS.ARCHIVED) continue;
+    if (!compiledAssigneeData[assignee]) assignee = "Unassigned";
+
+    // Handle ongoing tasks without a due date
+    if (!dueDateRaw || dueDateRaw === "") {
+      compiledAssigneeData[assignee].ongoingTasks.push({ desc, status, isOngoingSection: true });
+      continue;
+    }
+
+    if (dueDateRaw instanceof Date) {
+      let compareDueDate = new Date(dueDateRaw);
+      compareDueDate.setHours(0, 0, 0, 0);
+
+      // Evaluate overdue fallback dynamically if the date is in the past and not completed
+      if (compareDueDate < today && status !== STATUS.COMPLETED) {
+        status = STATUS.OVERDUE;
+      }
+
+      let taskDateKey = getDayKey(dueDateRaw);
+
+      if (compiledAssigneeData[assignee].days[taskDateKey]) {
+        compiledAssigneeData[assignee].days[taskDateKey].tasks.push({ desc, status });
+      } else if (compareDueDate < wednesday) {
+        // Only collect historical tasks if they are genuinely incomplete/overdue
+        if (status !== STATUS.COMPLETED) {
+          compiledAssigneeData[assignee].overdueTasks.push({ desc, status, dateObj: dueDateRaw });
+        }
+      }
+    }
+  }
+
+  // Presentation priority map configurations
+  const statusPriority = {
+    [STATUS.OVERDUE]: 1,
+    [STATUS.IN_PROGRESS]: 2,
+    [STATUS.BLOCKED]: 3,
+    [STATUS.NOT_STARTED]: 4,
+    [STATUS.COMPLETED]: 5
+  };
+
+  // Visual Formatter
+  const formatTaskLine = (t) => {
+    let squareEmoji = ":white_large_square:";
+    let displayDesc = t.desc;
+    const normalizedStatus = (t.status || "").toString().trim().toLowerCase();
+    let displayStatus = t.status;
+
+    // Apply strict green square styling overrides to tasks grouped in the ongoing block
+    if (t.isOngoingSection) {
+      squareEmoji = ":green_square:";
+    } else if (normalizedStatus === STATUS.OVERDUE.toLowerCase()) {
+      squareEmoji = ":red_square:";
+    } else if (normalizedStatus === STATUS.IN_PROGRESS.toLowerCase()) {
+      squareEmoji = ":yellow_square:";
+    } else if (normalizedStatus === STATUS.BLOCKED.toLowerCase()) {
+      squareEmoji = ":blue_square:";
+    }
+
+    // Always process completed formatting flags last to allow cross-out styles to show properly
+    if (normalizedStatus === STATUS.COMPLETED.toLowerCase()) {
+      squareEmoji = ":white_check_mark:";
+      displayDesc = `~~${displayDesc}~~`;
+    }
+
+    return `> ${squareEmoji} | \`${displayStatus}\`: ${displayDesc}\n`;
+  };
+
+  // 3. GENERATE TARGET PAYLOAD BLOCKS AND POST TO DISCORD API
+  coreOrder.forEach((member, index) => {
+    let memberHasTasks = false;
+    let messageBody = "";
+
+    const discordId = discordIdMap[member];
+    const userMention = (discordId && discordId !== "") ? `<@${discordId}>` : `**${member}**`;
+
+    // Custom Block Header Layout
+    messageBody += `\n_ _`;
+    messageBody += `\`\`\`${member}'s Tasks (${dateRangeStr})\`\`\`\n`;
+
+    // A. Historical Overdue block construction (Now only includes incomplete past tasks)
+    if (compiledAssigneeData[member].overdueTasks.length > 0) {
+      memberHasTasks = true;
+      messageBody += `🚨 __**Overdue / Past Tasks**__\n`;
+      
+      compiledAssigneeData[member].overdueTasks.sort((a, b) => (statusPriority[a.status] || 99) - (statusPriority[b.status] || 99));
+
+      compiledAssigneeData[member].overdueTasks.forEach(t => {
+        const pastDateStr = Utilities.formatDate(t.dateObj, Session.getScriptTimeZone(), "MM/dd");
+        let modifiedTask = { ...t, desc: `${t.desc} *(Due: ${pastDateStr})*` };
+        messageBody += formatTaskLine(modifiedTask);
+      });
+      messageBody += `\n`;
+    }
+
+    // B. Weekly Calendar day block construction
+    const structuralDays = Object.keys(compiledAssigneeData[member].days);
+    structuralDays.forEach(dayKey => {
+      const dayData = compiledAssigneeData[member].days[dayKey];
+      const dateObj = dayData.dateObj;
+
+      if (dayData.tasks.length > 0) {
+        memberHasTasks = true;
+
+        const monthName = Utilities.formatDate(dateObj, Session.getScriptTimeZone(), "MMMM");
+        const dayNum = Utilities.formatDate(dateObj, Session.getScriptTimeZone(), "d");
+        const dayOfWeek = Utilities.formatDate(dateObj, Session.getScriptTimeZone(), "EEEE");
+
+        messageBody += `__**${monthName} ${dayNum}** (*${dayOfWeek}*)__\n`;
+
+        dayData.tasks.sort((a, b) => (statusPriority[a.status] || 99) - (statusPriority[b.status] || 99));
+
+        dayData.tasks.forEach(t => {
+          messageBody += formatTaskLine(t);
+        });
+        messageBody += `\n`;
+      }
+    });
+
+    // C. Ongoing tasks block construction (No due date)
+    if (compiledAssigneeData[member].ongoingTasks.length > 0) {
+      memberHasTasks = true;
+      messageBody += `📌 __**Ongoing Tasks**__\n`;
+      
+      compiledAssigneeData[member].ongoingTasks.sort((a, b) => (statusPriority[a.status] || 99) - (statusPriority[b.status] || 99));
+
+      compiledAssigneeData[member].ongoingTasks.forEach(t => {
+        messageBody += formatTaskLine(t);
+      });
+      messageBody += `\n`;
+    }
+
+    messageBody += `:mega: ${userMention} \n\n`;
+    messageBody += `\n_ _`;
+
+    if (memberHasTasks) {
+      let existingMsgId = trackedMessageIds[member] || "";
+      let baseWebhookUrl = DISCORD_WEBHOOK_URL.split('?')[0];
+      let targetUrl = baseWebhookUrl;
+      let executionModeEdit = false;
+
+      if (existingMsgId !== "") {
+        targetUrl = `${baseWebhookUrl}/messages/${existingMsgId}`;
+        executionModeEdit = true;
+      } else {
+        targetUrl = `${baseWebhookUrl}?wait=true`;
+      }
+
+      let options = {
+        method: executionModeEdit ? "patch" : "post",
+        contentType: "application/json",
+        payload: JSON.stringify({ content: messageBody }),
+        muteHttpExceptions: true
+      };
+
+      try {
+        console.log(`Sending update for ${member}...`);
+        let response = UrlFetchApp.fetch(targetUrl, options);
+        console.log(`Finished ${member}: ${response.getResponseCode()}`);
+
+        if (!executionModeEdit && response.getResponseCode() >= 200 && response.getResponseCode() < 300) {
+          let responseText = response.getContentText();
+          if (responseText) {
+            let respData = JSON.parse(responseText);
+            if (respData && respData.id) {
+              let currentRow = memberRowMap[member];
+              if (currentRow) {
+                teamSheet.getRange(currentRow, 4).setValue(respData.id.toString());
+              }
+            }
+          }
+        }
+      } catch(err) {
+        console.error(`Transmission fault encountered on individual ${member}: ${err}`);
+      }
+
+      if (index < coreOrder.length - 1) {
+        let sleepTime = (typeof forcedDelay === "number") ? forcedDelay : 1500;
+        Utilities.sleep(Math.max(0, sleepTime));
+      }
+    }
+  });
+}
+
+function recoverPastTwoWeeks() {
+  // --- WEEK 1 RECOVERY: June 24 to June 30 Window ---
+  console.log("=== STARTING RECOVERY FOR WEEK: 06/24 - 06/30 ===");
+  let startWeek1 = new Date("2026-06-24T00:00:00");
+  let endWeek1 = new Date("2026-06-30T23:59:59");
+  executeIsolatedHistoricalPost(startWeek1, endWeek1);
+  
+  Utilities.sleep(5000); // Wait 5 seconds to separate the batches cleanly
+
+  // --- WEEK 2 RECOVERY: July 01 to July 07 Window ---
+  console.log("=== STARTING RECOVERY FOR WEEK: 07/01 - 07/07 ===");
+  let startWeek2 = new Date("2026-07-01T00:00:00");
+  let endWeek2 = new Date("2026-07-07T23:59:59");
+  executeIsolatedHistoricalPost(startWeek2, endWeek2);
+  
+  console.log("=== RECOVERY RUN COMPLETE ===");
+}
+
+function executeIsolatedHistoricalPost(startDate, endDate) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) return;
+
+  const data = sheet.getDataRange().getValues();
+  const teamData = getDiscordIdMap();
+  const discordIdMap = teamData.idMap;
+  const coreOrder = teamData.sortedNames;
+
+  const today = new Date();
+  today.setHours(0,0,0,0);
+
+  const formatHeaderDate = (d) => Utilities.formatDate(d, Session.getScriptTimeZone(), "MM/dd");
+  const dateRangeStr = `${formatHeaderDate(startDate)} - ${formatHeaderDate(endDate)}`;
+  const getDayKey = (d) => Utilities.formatDate(d, Session.getScriptTimeZone(), "yyyy-MM-dd");
+
+  let compiledAssigneeData = {};
+  coreOrder.forEach(member => {
+    compiledAssigneeData[member] = { overdueTasks: [], ongoingTasks: [], days: {} };
+  });
+
+  // Pre-populate daily calendar buckets for the specified historical frame
+  for (let i = 0; i < 7; i++) {
+    let currentLoopDay = new Date(startDate);
+    currentLoopDay.setDate(startDate.getDate() + i);
+    let dayKey = getDayKey(currentLoopDay);
+
+    coreOrder.forEach(member => {
+      compiledAssigneeData[member].days[dayKey] = { dateObj: currentLoopDay, tasks: [] };
+    });
+  }
+
+  // Read Sheet Matrix Data
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    const task = buildTaskObject(row, i + 2);
+    if (!task.description || !task.taskId || task.status === STATUS.CANCELLED || task.status === STATUS.ARCHIVED) continue;
+
+    let assignee = task.assignee || "Unassigned";
+    if (!compiledAssigneeData[assignee]) continue;
+
+    const dueDateRaw = task.dueDate;
+    let status = task.status || STATUS.NOT_STARTED;
+
+    // Handle ongoing tasks without a due date
+    if (!dueDateRaw || dueDateRaw === "") {
+      compiledAssigneeData[assignee].ongoingTasks.push({ desc: task.description, status, isOngoingSection: true });
+      continue;
+    }
+
+    if (dueDateRaw instanceof Date) {
+      let compareDueDate = new Date(dueDateRaw);
+      compareDueDate.setHours(0, 0, 0, 0);
+
+      if (compareDueDate < startDate && status !== STATUS.COMPLETED) {
+        status = STATUS.OVERDUE;
+      }
+
+      let taskDateKey = getDayKey(dueDateRaw);
+
+      if (compiledAssigneeData[assignee].days[taskDateKey]) {
+        compiledAssigneeData[assignee].days[taskDateKey].tasks.push({ desc: task.description, status });
+      } else if (compareDueDate < startDate && status !== STATUS.COMPLETED) {
+        compiledAssigneeData[assignee].overdueTasks.push({ desc: task.description, status, dateObj: dueDateRaw });
+      }
+    }
+  }
+
+  const statusPriority = { [STATUS.OVERDUE]: 1, [STATUS.IN_PROGRESS]: 2, [STATUS.BLOCKED]: 3, [STATUS.NOT_STARTED]: 4, [STATUS.COMPLETED]: 5 };
+
+  const formatTaskLine = (t) => {
+    let squareEmoji = ":white_large_square:";
+    let displayDesc = t.desc;
+    const normalizedStatus = (t.status || "").toString().trim().toLowerCase();
+
+    if (t.isOngoingSection) {
+      squareEmoji = ":green_square:";
+    } else if (normalizedStatus === STATUS.OVERDUE.toLowerCase()) {
+      squareEmoji = ":red_square:";
+    } else if (normalizedStatus === STATUS.IN_PROGRESS.toLowerCase()) {
+      squareEmoji = ":yellow_square:";
+    } else if (normalizedStatus === STATUS.BLOCKED.toLowerCase()) {
+      squareEmoji = ":blue_square:";
+    }
+
+    if (normalizedStatus === STATUS.COMPLETED.toLowerCase()) {
+      squareEmoji = ":white_check_mark:";
+      displayDesc = `~~${displayDesc}~~`;
+    }
+
+    return `> ${squareEmoji} | \`${t.status}\`: ${displayDesc}\n`;
+  };
+
+  // Generate Messages and Force POST (Creates new separate messages)
+  coreOrder.forEach((member, index) => {
+    let memberHasTasks = false;
+    let messageBody = `\n_ _\n\`\`\`${member}'s Tasks (${dateRangeStr})\`\`\`\n`;
+
+    // Overdue Segment
+    if (compiledAssigneeData[member].overdueTasks.length > 0) {
+      memberHasTasks = true;
+      messageBody += `🚨 __**Overdue / Past Tasks**__\n`;
+      compiledAssigneeData[member].overdueTasks.sort((a, b) => (statusPriority[a.status] || 99) - (statusPriority[b.status] || 99));
+      compiledAssigneeData[member].overdueTasks.forEach(t => {
+        const pastDateStr = Utilities.formatDate(t.dateObj, Session.getScriptTimeZone(), "MM/dd");
+        messageBody += formatTaskLine({ ...t, desc: `${t.desc} *(Due: ${pastDateStr})*` });
+      });
+      messageBody += `\n`;
+    }
+
+    // Weekly Days Segment
+    Object.keys(compiledAssigneeData[member].days).forEach(dayKey => {
+      const dayData = compiledAssigneeData[member].days[dayKey];
+      if (dayData.tasks.length > 0) {
+        memberHasTasks = true;
+        const monthName = Utilities.formatDate(dayData.dateObj, Session.getScriptTimeZone(), "MMMM");
+        const dayNum = Utilities.formatDate(dayData.dateObj, Session.getScriptTimeZone(), "d");
+        const dayOfWeek = Utilities.formatDate(dayData.dateObj, Session.getScriptTimeZone(), "EEEE");
+        messageBody += `__**${monthName} ${dayNum}** (*${dayOfWeek}*)__\n`;
+        dayData.tasks.sort((a, b) => (statusPriority[a.status] || 99) - (statusPriority[b.status] || 99));
+        dayData.tasks.forEach(t => { messageBody += formatTaskLine(t); });
+        messageBody += `\n`;
+      }
+    });
+
+    // Ongoing Segment
+    if (compiledAssigneeData[member].ongoingTasks.length > 0) {
+      memberHasTasks = true;
+      messageBody += `📌 __**Ongoing Tasks**__\n`;
+      compiledAssigneeData[member].ongoingTasks.sort((a, b) => (statusPriority[a.status] || 99) - (statusPriority[b.status] || 99));
+      compiledAssigneeData[member].ongoingTasks.forEach(t => { messageBody += formatTaskLine(t); });
+      messageBody += `\n`;
+    }
+
+    const discordId = discordIdMap[member];
+    messageBody += `:mega: ${(discordId) ? `<@${discordId}>` : `**${member}**`} \n\n\n_ _`;
+
+    if (memberHasTasks) {
+      let baseWebhookUrl = DISCORD_WEBHOOK_URL.split('?')[0];
+      let options = {
+        method: "post",
+        contentType: "application/json",
+        payload: JSON.stringify({ content: messageBody }),
+        muteHttpExceptions: true
+      };
+
+      try {
+        let response = UrlFetchApp.fetch(`${baseWebhookUrl}?wait=true`, options);
+        console.log(`Generated message for ${member} (${dateRangeStr}) -> Status: ${response.getResponseCode()}`);
+      } catch(err) {
+        console.error(`Error sending message for ${member}: ${err}`);
+      }
+      Utilities.sleep(1500);
+    }
+  });
+}
